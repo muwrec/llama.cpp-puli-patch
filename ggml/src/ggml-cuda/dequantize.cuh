@@ -3,6 +3,7 @@
 #include "common.cuh"
 #include "common-float.cuh"
 #include "convert.cuh"
+#include "tq1_g.cuh"
 
 typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int iqs, float2 & v);
 
@@ -456,5 +457,38 @@ static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const i
     for (int j = 0; j < 4; ++j) {
         y[j+ 0] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] & 0xf]*0.5f);
         y[j+16] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] >>  4]*0.5f);
+    }
+}
+
+// Loyal Puli TQ1_G: 256 weights per 58-byte block. 64 threads, four consecutive weights per thread.
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_tq1_g(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
+    const block_tq1_g * x = (const block_tq1_g *) vx + ib;
+    const int c  = tid >> 2; // 16-weight chunk, 0..15
+    const int j4 = tid & 3;  // group of four weights inside the chunk
+    const int k0 = 4*j4;
+
+    float w[4];
+    if (c < 15) {
+        const uint8_t * q = c < 10 ? x->qs + 16*(c & 1) : x->qs + 32;
+        const uint32_t p = tq1_g_pow3_cuda(c < 10 ? c/2 : c - 10);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            w[r] = (float) tq1_g_trit_cuda(q[k0 + r], p);
+        }
+    } else {
+        // chunk 15: weights 240 + 4*n + r come from digit n of qh[r], here n == j4
+        const uint32_t p = tq1_g_pow3_cuda(j4);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            w[r] = (float) tq1_g_trit_cuda(x->qh[r], p);
+        }
+    }
+
+    const float a = tq1_g_gain_cuda((x->g[c/4] >> (2*(c%4))) & 3) * tq1_g_scale_tab_cuda[x->s[c/8]];
+    dst_t * y = yy + 16*c + k0;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        y[r] = ggml_cuda_cast<dst_t>(w[r] * a);
     }
 }

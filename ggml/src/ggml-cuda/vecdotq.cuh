@@ -2,6 +2,7 @@
 
 #include "common-float.cuh"
 #include "common-math.cuh"
+#include "tq1_g.cuh"
 
 #include <cstdint>
 
@@ -1458,4 +1459,52 @@ static __device__ __forceinline__ int unpack_scales_q45_K(const int * scales, co
     //   - ksc == 3:  m4,  m5,  m6,  m7
     return ((scales[(ksc%2) + (ksc!=0)] >> (4 * (ksc & (ksc/2)))) & 0x0F0F0F0F) | // lower 4 bits
            ((scales[ksc/2]              >> (2 * (ksc % 2)))       & 0x30303030);  // upper 2 bits
+}
+
+#define VDR_TQ1_G_Q8_1_MMVQ 1
+
+// Loyal Puli TQ1_G dot product with Q8_1. iqs is the 16-weight chunk index (0..15) of block kbx.
+// With qi = 16 and vdr = 1 MMVQ assigns 16 threads per superblock, one chunk per thread.
+static __device__ __forceinline__ float vec_dot_tq1_g_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_tq1_g * x = (const block_tq1_g *) vbq + kbx;
+    const int c = iqs;
+
+    const block_q8_1 * yb = bq8_1 + (c >> 1);
+    const int j_off = 4*(c & 1); // int32 index of the first 16-weight half of the 32-value Q8_1 block
+    int u[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        u[k] = get_int_b4(yb->qs, j_off + k);
+    }
+
+    int sumi = 0;
+    if (c < 15) {
+        const uint8_t * q = c < 10 ? x->qs + 16*(c & 1) : x->qs + 32;
+        const uint32_t p = tq1_g_pow3_cuda(c < 10 ? c/2 : c - 10);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint32_t packed = 0;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                packed |= ((uint32_t) (uint8_t) tq1_g_trit_cuda(q[4*k + r], p)) << (8*r);
+            }
+            sumi = ggml_cuda_dp4a((int) packed, u[k], sumi);
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t p = tq1_g_pow3_cuda(k);
+            uint32_t packed = 0;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                packed |= ((uint32_t) (uint8_t) tq1_g_trit_cuda(x->qh[r], p)) << (8*r);
+            }
+            sumi = ggml_cuda_dp4a((int) packed, u[k], sumi);
+        }
+    }
+
+    const float a = tq1_g_gain_cuda((x->g[c/4] >> (2*(c%4))) & 3) * tq1_g_scale_tab_cuda[x->s[c/8]];
+    return __low2float(yb->ds) * a * (float) sumi;
 }
