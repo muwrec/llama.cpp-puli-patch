@@ -1320,6 +1320,177 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
+// Dedicated TQ1_G batch-1 decode kernel: WARPS warps per block, ROWS rows per block.
+// All lanes stride over the superblocks of the K dimension together (coalesced reads), each group of
+// 4 lanes owns one quarter of a superblock (64 weights), and rows are accumulated in registers.
+// Uses chain-based trit unpacking, shared-memory scale/gain tables and a single dp4a per 4-weight chunk.
+template <int WARPS, int ROWS, typename dst_t>
+__global__ void __launch_bounds__(WARPS * 32, 12)
+mul_mat_vec_q_tq1_g_kernel(
+        const uint8_t * __restrict__ vx, const size_t nb01, const int blocks_per_row,
+        const int nrows_x, const int nrows_dst, const block_q8_1 * __restrict__ vy, dst_t * __restrict__ dst) {
+    __shared__ float stab[256];
+    __shared__ float sgs4[4];
+    __shared__ float sm[WARPS][ROWS];
+
+    const int tid = threadIdx.x;
+    const int nthr = WARPS * 32;
+#pragma unroll
+    for (int i = tid; i < 256; i += nthr) {
+        stab[i] = tq1_g_scale_tab_cuda[i];
+    }
+    if (tid < 4) {
+        sgs4[tid] = tq1_g_gain_cuda(tid);
+    }
+    __syncthreads();
+
+    const int t = tid & 3;     // lane within a 4-lane group: quarter of the superblock
+    const int grp = tid >> 2;  // 0..WARPS*8-1
+    const int row0 = blockIdx.x * ROWS;
+    const uint32_t pt = t == 0 ? 1u : t == 1 ? 3u : t == 2 ? 9u : 27u;
+
+    float acc[ROWS];
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+        acc[i] = 0.0f;
+    }
+
+    for (int kbx = grp; kbx < blocks_per_row; kbx += nthr / 4) {
+        const block_q8_1 * yb8 = vy + (size_t) kbx * (QK_TQ1_G / QK8_1);
+        int u[16], nus[16];
+        float yd[8];
+#pragma unroll
+        for (int c = 0; c < 16; ++c) {
+            u[c] = get_int_b4(yb8[c >> 1].qs, 4 * (c & 1) + t);
+            nus[c] = -ggml_cuda_dp4a(0x01010101, u[c], 0);
+        }
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            yd[d] = __low2float(yb8[d].ds);
+        }
+
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const int row = (row0 + r < nrows_x) ? (row0 + r) : (nrows_x - 1);
+            const uint8_t * x = vx + (size_t) row * nb01 + (size_t) kbx * sizeof(block_tq1_g);
+            const uint32_t w0 = tq1_g_load_u32_u16(x + 4 * t);
+            const uint32_t w1 = tq1_g_load_u32_u16(x + 16 + 4 * t);
+            const uint32_t w2 = tq1_g_load_u32_u16(x + 32 + 4 * t);
+            const uint32_t wb = tq1_g_load_u32_u16(x + 48);
+            const uint32_t gw = tq1_g_load_u32_u16(x + 52);
+            uint16_t s16;
+            memcpy(&s16, x + 56, 2);
+            const float sc0 = stab[s16 & 0xFF];
+            const float sc1 = stab[s16 >> 8];
+            float ys[8];
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                ys[d] = yd[d] * sc0;
+            }
+#pragma unroll
+            for (int d = 4; d < 8; ++d) {
+                ys[d] = yd[d] * sc1;
+            }
+
+            float s = 0.0f;
+#define TQ1_G_TERM(CH, TV, YBI) { \
+                const int dot = ggml_cuda_dp4a((int) (TV), u[CH], nus[CH]); \
+                s = fmaf(ys[YBI] * sgs4[(gw >> (2 * (CH))) & 3], (float) dot, s); \
+            }
+            uint32_t t0[5], t1[5], t2[5];
+            tq1_g_unpack5_plus1(w0, t0);
+            tq1_g_unpack5_plus1(w1, t1);
+            TQ1_G_TERM(0,  t0[0], 0)
+            TQ1_G_TERM(1,  t1[0], 0)
+            TQ1_G_TERM(2,  t0[1], 1)
+            TQ1_G_TERM(3,  t1[1], 1)
+            TQ1_G_TERM(4,  t0[2], 2)
+            TQ1_G_TERM(5,  t1[2], 2)
+            TQ1_G_TERM(6,  t0[3], 3)
+            TQ1_G_TERM(7,  t1[3], 3)
+            TQ1_G_TERM(8,  t0[4], 4)
+            TQ1_G_TERM(9,  t1[4], 4)
+            tq1_g_unpack5_plus1(w2, t2);
+            TQ1_G_TERM(10, t2[0], 5)
+            TQ1_G_TERM(11, t2[1], 5)
+            TQ1_G_TERM(12, t2[2], 6)
+            TQ1_G_TERM(13, t2[3], 6)
+            TQ1_G_TERM(14, t2[4], 7)
+            {
+                const uint32_t e = ((wb & 0x00FF00FFu) * pt) & 0x00FF00FFu;
+                const uint32_t o = (((wb >> 8) & 0x00FF00FFu) * pt) & 0x00FF00FFu;
+                const uint32_t me = e * 3u;
+                const uint32_t mo = o * 3u;
+                const uint32_t tv = ((me >> 8) & 0x00030003u) | (mo & 0x03000300u);
+                TQ1_G_TERM(15, tv, 7)
+            }
+#undef TQ1_G_TERM
+            acc[r] += s;
+        }
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc[i] += __shfl_down_sync(0xffffffffu, acc[i], off);
+        }
+        if (lane == 0) {
+            sm[warp][i] = acc[i];
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            float v = lane < WARPS ? sm[lane][i] : 0.0f;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                v += __shfl_down_sync(0xffffffffu, v, off);
+            }
+            const int row = row0 + i;
+            if (lane == 0 && row < nrows_x && row < nrows_dst) {
+                dst[row] = ggml_cuda_cast<dst_t>(v);
+            }
+        }
+    }
+}
+
+template <int WARPS, int ROWS, typename dst_t>
+static void mul_mat_vec_q_tq1_g_launch_t(
+        const uint8_t * vx, size_t nb01, int blocks_per_row, int nrows_x, int nrows_dst,
+        const block_q8_1 * vy, void * dst, cudaStream_t stream) {
+    const dim3 grid((nrows_x + ROWS - 1) / ROWS);
+    mul_mat_vec_q_tq1_g_kernel<WARPS, ROWS, dst_t><<<grid, WARPS * 32, 0, stream>>>(
+        vx, nb01, blocks_per_row, nrows_x, nrows_dst, vy, (dst_t *) dst);
+}
+
+static void mul_mat_vec_q_tq1_g_launch(
+        const void * vx, const void * vy, void * dst, const ggml_type type_dst,
+        const int ncols_x, const int nrows_x, const int nrows_dst,
+        const int stride_row_x, cudaStream_t stream) {
+    const int blocks_per_row = ncols_x / QK_TQ1_G;
+    const size_t nb01 = (size_t) stride_row_x * sizeof(block_tq1_g);
+    const uint8_t * vx_b = (const uint8_t *) vx;
+    const block_q8_1 * vy_q = (const block_q8_1 *) vy;
+    if (type_dst == GGML_TYPE_F32) {
+        if (nrows_x <= 4096) {
+            mul_mat_vec_q_tq1_g_launch_t<2, 6, float>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, stream);
+        } else {
+            mul_mat_vec_q_tq1_g_launch_t<2, 8, float>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, stream);
+        }
+    } else {
+        GGML_ASSERT(type_dst == GGML_TYPE_BF16);
+        if (nrows_x <= 4096) {
+            mul_mat_vec_q_tq1_g_launch_t<2, 6, nv_bfloat16>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, stream);
+        } else {
+            mul_mat_vec_q_tq1_g_launch_t<2, 8, nv_bfloat16>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, stream);
+        }
+    }
+}
+
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
@@ -1350,6 +1521,20 @@ static void mul_mat_vec_q_switch_ncols_dst(
     constexpr int vdr                   = get_vdr_mmvq(type);
     const int     blocks_per_row_x      = ncols_x / qk;
     const int     blocks_per_iter_1warp = vdr * warp_size / qi;
+
+    if constexpr (type == GGML_TYPE_TQ1_G) {
+        const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                                fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.shared_up != nullptr;
+        if (!has_ids && !has_fusion && ncols_dst == 1 &&
+                nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1 &&
+                nsamples_x == 1 && nsamples_dst == 1 &&
+                warp_size == 32 && GGML_CUDA_CC_IS_NVIDIA(cc) && nrows_x > 0 &&
+                stride_row_x == blocks_per_row_x &&
+                (type_dst == GGML_TYPE_F32 || type_dst == GGML_TYPE_BF16)) {
+            mul_mat_vec_q_tq1_g_launch(vx, vy, dst, type_dst, ncols_x, nrows_x, nrows_dst, stride_row_x, stream);
+            return;
+        }
+    }
 
     const auto should_use_small_k = [&](int c_ncols_dst) {
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do

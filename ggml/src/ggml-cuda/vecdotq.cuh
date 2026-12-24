@@ -1463,48 +1463,103 @@ static __device__ __forceinline__ int unpack_scales_q45_K(const int * scales, co
 
 #define VDR_TQ1_G_Q8_1_MMVQ 1
 
-// Loyal Puli TQ1_G dot product with Q8_1. iqs is the 16-weight chunk index (0..15) of block kbx.
-// With qi = 16 and vdr = 1 MMVQ assigns 16 threads per superblock, one chunk per thread.
+// Loyal Puli TQ1_G dot product with Q8_1 (generic MMVQ path, batch > 1 / MUL_MAT_ID).
+// With qi = 4 and vdr = 1 MMVQ assigns 4 threads per superblock, 64 weights per thread.
+// Unpack 4 consecutive bytes in w into 4 packed bytes holding (trit + 1) in {0,1,2}, without cross-byte carries.
+static __device__ __forceinline__ uint32_t tq1_g_unpack4_plus1(uint32_t w, const uint32_t p) {
+    const uint32_t a0 = w & 0x00FF00FFu;
+    const uint32_t a1 = (w >> 8) & 0x00FF00FFu;
+    const uint32_t v0 = (a0 * p) & 0x00FF00FFu;
+    const uint32_t v1 = (a1 * p) & 0x00FF00FFu;
+    const uint32_t r0 = ((v0 * 3u) >> 8) & 0x00030003u;
+    const uint32_t r1 = ((v1 * 3u) >> 8) & 0x00030003u;
+    return r0 | (r1 << 8);
+}
+
+static __device__ __forceinline__ uint32_t tq1_g_load_u32_u16(const uint8_t * q) {
+    // x is 2-byte aligned (sizeof(block_tq1_g) == 58), so 16-bit loads are always aligned.
+    uint16_t lo, hi;
+    memcpy(&lo, q + 0, 2);
+    memcpy(&hi, q + 2, 2);
+    return (uint32_t) lo | ((uint32_t) hi << 16);
+}
+
+// Unpack the 5 base-3 digits of the 4 bytes in w into 5 packed uint32 words holding (trit + 1) in {0,1,2}.
+// Uses a multiply-by-3 carry chain: 2 IMAD + 1 SHF + 4 LOP3 per digit, no PRMT.
+static __device__ __forceinline__ void tq1_g_unpack5_plus1(uint32_t w, uint32_t t[5]) {
+    uint32_t e = w & 0x00FF00FFu;
+    uint32_t o = (w >> 8) & 0x00FF00FFu;
+#pragma unroll
+    for (int d = 0; d < 5; ++d) {
+        const uint32_t me = e * 3u;
+        const uint32_t mo = o * 3u;
+        t[d] = ((me >> 8) & 0x00030003u) | (mo & 0x03000300u);
+        e = me & 0x00FF00FFu;
+        o = mo & 0x00FF00FFu;
+    }
+}
+
+static __device__ __forceinline__ float tq1_g_dot4(const uint32_t t, const int u) {
+    const int sumi = ggml_cuda_dp4a((int) t, u, 0);
+    const int sumu = ggml_cuda_dp4a(0x01010101, u, 0);
+    return (float) (sumi - sumu);
+}
+
+// MMVQ with qi = 4, vdr = 1: 4 threads per superblock (iqs = t in 0..3), 64 weights per thread.
+// Each thread owns 3 disjoint 32-bit words of qs (8 x uint16_t loads total) so warps never load overlapping bytes,
+// and partial dots of 4 weights are scaled per chunk before summation.
 static __device__ __forceinline__ float vec_dot_tq1_g_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_tq1_g * x = (const block_tq1_g *) vbq + kbx;
-    const int c = iqs;
+    const int t = iqs; // 0..3 -> k_local group [4*t, 4*t + 4)
 
-    const block_q8_1 * yb = bq8_1 + (c >> 1);
-    const int j_off = 4*(c & 1); // int32 index of the first 16-weight half of the 32-value Q8_1 block
-    int u[4];
+    uint32_t w[3];
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        u[k] = get_int_b4(yb->qs, j_off + k);
+    for (int a = 0; a < 3; ++a) {
+        w[a] = tq1_g_load_u32_u16(x->qs + 16*a + 4*t);
+    }
+    uint16_t hlo, hhi;
+    memcpy(&hlo, x->qh + 0, 2);
+    memcpy(&hhi, x->qh + 2, 2);
+    const uint32_t wb = (uint32_t) hlo | ((uint32_t) hhi << 16);
+
+    const float sc[2] = { tq1_g_scale_tab_cuda[x->s[0]], tq1_g_scale_tab_cuda[x->s[1]] };
+
+    float sumf = 0.0f;
+#pragma unroll
+    for (int d = 0; d < 5; ++d) {
+        const uint32_t p = tq1_g_pow3_cuda(d);
+        const uint32_t tv = tq1_g_unpack4_plus1(w[0], p);
+        // c = 2*d: yb = bq8_1 + d, int32 offset = t
+        {
+            const int c = 2*d;
+            const block_q8_1 * yb = bq8_1 + d;
+            const float a = tq1_g_gain_cuda((x->g[c/4] >> (2*(c%4))) & 3) * sc[c/8];
+            sumf += __low2float(yb->ds) * a * tq1_g_dot4(tv, get_int_b4(yb->qs, t));
+        }
+        // c = 2*d + 1: yb = bq8_1 + d, int32 offset = 4 + t
+        {
+            const int c = 2*d + 1;
+            const block_q8_1 * yb = bq8_1 + d;
+            const float a = tq1_g_gain_cuda((x->g[c/4] >> (2*(c%4))) & 3) * sc[c/8];
+            sumf += __low2float(yb->ds) * a * tq1_g_dot4(tq1_g_unpack4_plus1(w[1], p), get_int_b4(yb->qs, 4 + t));
+        }
+        // c = 10 + d: yb = bq8_1 + 5 + (d >> 1), int32 offset = 4*(d & 1) + t
+        {
+            const int c = 10 + d;
+            const block_q8_1 * yb = bq8_1 + 5 + (d >> 1);
+            const float a = tq1_g_gain_cuda((x->g[c/4] >> (2*(c%4))) & 3) * sc[c/8];
+            sumf += __low2float(yb->ds) * a * tq1_g_dot4(tq1_g_unpack4_plus1(w[2], p), get_int_b4(yb->qs, 4*(d & 1) + t));
+        }
     }
 
-    int sumi = 0;
-    if (c < 15) {
-        const uint8_t * q = c < 10 ? x->qs + 16*(c & 1) : x->qs + 32;
-        const uint32_t p = tq1_g_pow3_cuda(c < 10 ? c/2 : c - 10);
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            uint32_t packed = 0;
-#pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                packed |= ((uint32_t) (uint8_t) tq1_g_trit_cuda(q[4*k + r], p)) << (8*r);
-            }
-            sumi = ggml_cuda_dp4a((int) packed, u[k], sumi);
-        }
-    } else {
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const uint32_t p = tq1_g_pow3_cuda(k);
-            uint32_t packed = 0;
-#pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                packed |= ((uint32_t) (uint8_t) tq1_g_trit_cuda(x->qh[r], p)) << (8*r);
-            }
-            sumi = ggml_cuda_dp4a((int) packed, u[k], sumi);
-        }
+    // chunk 15, digit d = t: byte qh[r], weights 240 + 4*t + r -> yb = bq8_1 + 7, int32 offset 4 + t
+    {
+        const int c = 15;
+        const block_q8_1 * yb = bq8_1 + 7;
+        const float a = tq1_g_gain_cuda((x->g[c/4] >> (2*(c%4))) & 3) * sc[c/8];
+        sumf += __low2float(yb->ds) * a * tq1_g_dot4(tq1_g_unpack4_plus1(wb, tq1_g_pow3_cuda(t)), get_int_b4(yb->qs, 4 + t));
     }
-
-    const float a = tq1_g_gain_cuda((x->g[c/4] >> (2*(c%4))) & 3) * tq1_g_scale_tab_cuda[x->s[c/8]];
-    return __low2float(yb->ds) * a * (float) sumi;
+    return sumf;
 }

@@ -199,8 +199,8 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S> {
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_TQ1_G> {
     static constexpr int qk = QK_TQ1_G;
-    static constexpr int qr = 4;             // qi/vdr = 16 threads per superblock, one 16-weight chunk per thread (vdr = 1)
-    static constexpr int qi = QK_TQ1_G / 16;
+    static constexpr int qr = 64;            // qi/vdr = 4 threads per superblock, 64 weights per thread (vdr = 1)
+    static constexpr int qi = QK_TQ1_G / 64;
     static constexpr int bs = sizeof(block_tq1_g);
 };
 
