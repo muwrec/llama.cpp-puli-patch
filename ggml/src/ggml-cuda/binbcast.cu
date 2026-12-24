@@ -4,6 +4,7 @@
 #include "binbcast.cuh"
 #include "convert.cuh"
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 template<typename T, size_t>
@@ -412,12 +413,48 @@ static __global__ void k_repeat_back(
     dst[tid3*ne2*ne1*ne0 + tid2*ne1*ne0 + tid1*ne0 + tid0] = sum;
 }
 
+// Contiguous same-shape F32 elementwise op (the common decode case: a 1D vector scaled or added to
+// itself): vectorized float4 path, one element group per thread.
+template <float (*bin_op)(const float, const float)>
+static __global__ void k_bin_bcast_vec4(const float4 * a_ptr,
+                                        const float4 * b_ptr,
+                                        float4 * c_ptr,
+                                        const uint32_t n4) {
+    const float4 * GGML_CUDA_RESTRICT a = a_ptr;
+    const float4 * GGML_CUDA_RESTRICT b = b_ptr;
+    float4 * GGML_CUDA_RESTRICT c = c_ptr;
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= n4) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const float4 x = a[i];
+    const float4 y = b[i];
+    c[i] = make_float4(bin_op(x.x, y.x), bin_op(x.y, y.y), bin_op(x.z, y.z), bin_op(x.w, y.w));
+}
+
 template <float (*bin_op)(const float, const float), int n_fuse = 1>
 struct bin_bcast_cuda {
     template<typename src0_t, typename src1_t, typename dst_t>
     void operator()(const struct ggml_tensor * src0, const struct ggml_tensor * src1, struct ggml_tensor * dst,
             const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
             cudaStream_t stream) {
+        if constexpr (n_fuse == 1 && std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>) {
+            if (src0 != nullptr && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+                    ggml_are_same_shape(src0, src1) && ggml_are_same_shape(src0, dst) &&
+                    ((uintptr_t) src0_dd & 15) == 0 && ((uintptr_t) src1_dd & 15) == 0 && ((uintptr_t) dst_dd & 15) == 0 &&
+                    (ggml_nelements(dst) % 4) == 0 && ggml_nelements(dst) > 0) {
+                const uint32_t n4    = (uint32_t) (ggml_nelements(dst) / 4);
+                const uint32_t block = 64;
+                const uint32_t grid  = (n4 + block - 1) / block;
+                const ggml_cuda_kernel_launch_params launch_params =
+                    ggml_cuda_kernel_launch_params(dim3(grid), dim3(block), 0, stream);
+                ggml_cuda_kernel_launch(k_bin_bcast_vec4<bin_op>, launch_params,
+                    (const float4 *) src0_dd, (const float4 *) src1_dd, (float4 *) dst_dd, n4);
+                return;
+            }
+        }
         launch_bin_bcast_pack<bin_op, src0_t, src1_t, dst_t>(
             src0, src1, dst, src0_dd, src1_dd, dst_dd, stream, std::make_index_sequence<n_fuse>{});
     }

@@ -7,9 +7,10 @@
 // wide FWHT blocks use one row per thread block with this many threads
 #define GGML_CUDA_FWHT_BLOCK_NT 256
 
-template <int N, typename T>
+template <int N, typename T, bool HAS_SCALE = false>
 __launch_bounds__(4*ggml_cuda_get_physical_warp_size(), 1)
-__global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, const float scale) {
+__global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, const float scale,
+                          const float * in_scale = nullptr) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
@@ -28,7 +29,11 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
     ggml_cuda_pdl_sync();
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
-        reg[i] = ggml_cuda_cast<float>(src[i * warp_size + lane]) * scale;
+        float v = ggml_cuda_cast<float>(src[i * warp_size + lane]) * scale;
+        if constexpr (HAS_SCALE) {
+            v *= in_scale[r * N + i * warp_size + lane];
+        }
+        reg[i] = v;
     }
 
 #pragma unroll
@@ -67,9 +72,10 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
 // Wide blocks: one row per thread block instead of per warp, so each thread keeps N/NT
 // values rather than N/32. Stages below the warp width still shuffle, those up to the
 // block width go through shared memory, and the rest stay in registers.
-template <int N, int NT, typename T>
+template <int N, int NT, typename T, bool HAS_SCALE = false>
 __launch_bounds__(NT, 1)
-__global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows, const float scale) {
+__global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows, const float scale,
+                                const float * in_scale = nullptr) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int NE        = N / NT;
     static_assert(NE >= 1 && N % NT == 0 && NT % warp_size == 0, "bad FWHT block shape");
@@ -92,7 +98,11 @@ __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows
     float reg[NE];
 #pragma unroll
     for (int i = 0; i < NE; ++i) {
-        reg[i] = ggml_cuda_cast<float>(src[i * NT + tid]) * scale;
+        float v = ggml_cuda_cast<float>(src[i * NT + tid]) * scale;
+        if constexpr (HAS_SCALE) {
+            v *= in_scale[r * N + i * NT + tid];
+        }
+        reg[i] = v;
     }
 
     // stages within a warp: partner differs in the lane bits
@@ -145,10 +155,11 @@ __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows
     }
 }
 
-template <typename T>
-static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src, ggml_tensor * dst) {
-    const int     n    = src->ne[0];
-    const int64_t rows = ggml_nrows(src);
+template <typename T, bool HAS_SCALE = false>
+static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src, ggml_tensor * dst,
+                                   const float * in_scale = nullptr) {
+    const int     n    = dst->ne[0];
+    const int64_t rows = ggml_nelements(dst) / n;
 
     const T *     src_d = (const T *) src->data;
     float *       dst_d = (float *) dst->data;
@@ -168,16 +179,16 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_t
 
     switch (n) {
         case 64:
-            ggml_cuda_kernel_launch(fwht_cuda<64, T>, launch_params, src_d, dst_d, rows, scale);
+            ggml_cuda_kernel_launch(fwht_cuda<64, T, HAS_SCALE>, launch_params, src_d, dst_d, rows, scale, in_scale);
             return true;
         case 128:
-            ggml_cuda_kernel_launch(fwht_cuda<128, T>, launch_params, src_d, dst_d, rows, scale);
+            ggml_cuda_kernel_launch(fwht_cuda<128, T, HAS_SCALE>, launch_params, src_d, dst_d, rows, scale, in_scale);
             return true;
         case 256:
-            ggml_cuda_kernel_launch(fwht_cuda<256, T>, launch_params, src_d, dst_d, rows, scale);
+            ggml_cuda_kernel_launch(fwht_cuda<256, T, HAS_SCALE>, launch_params, src_d, dst_d, rows, scale, in_scale);
             return true;
         case 512:
-            ggml_cuda_kernel_launch(fwht_cuda<512, T>, launch_params, src_d, dst_d, rows, scale);
+            ggml_cuda_kernel_launch(fwht_cuda<512, T, HAS_SCALE>, launch_params, src_d, dst_d, rows, scale, in_scale);
             return true;
         default:
             break;
@@ -194,18 +205,18 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_t
 
         switch (n) {
             case 1024:
-                ggml_cuda_kernel_launch(fwht_cuda_block<1024, nt, T>, launch_params_w, src_d, dst_d, rows, scale);
+                ggml_cuda_kernel_launch(fwht_cuda_block<1024, nt, T, HAS_SCALE>, launch_params_w, src_d, dst_d, rows, scale, in_scale);
                 return true;
             case 2048:
-                ggml_cuda_kernel_launch(fwht_cuda_block<2048, nt, T>, launch_params_w, src_d, dst_d, rows, scale);
+                ggml_cuda_kernel_launch(fwht_cuda_block<2048, nt, T, HAS_SCALE>, launch_params_w, src_d, dst_d, rows, scale, in_scale);
                 return true;
             case 4096:
-                ggml_cuda_kernel_launch(fwht_cuda_block<4096, nt, T>, launch_params_w, src_d, dst_d, rows, scale);
+                ggml_cuda_kernel_launch(fwht_cuda_block<4096, nt, T, HAS_SCALE>, launch_params_w, src_d, dst_d, rows, scale, in_scale);
                 return true;
 #if !defined(GGML_USE_MUSA)
             // 32 KB of shared memory, above the MUSA limit; falls back there
             case 8192:
-                ggml_cuda_kernel_launch(fwht_cuda_block<8192, nt, T>, launch_params_w, src_d, dst_d, rows, scale);
+                ggml_cuda_kernel_launch(fwht_cuda_block<8192, nt, T, HAS_SCALE>, launch_params_w, src_d, dst_d, rows, scale, in_scale);
                 return true;
 #endif // !defined(GGML_USE_MUSA)
             default:
@@ -214,12 +225,35 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_t
     }
 }
 
+bool ggml_cuda_op_fwht_scale(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
+                             const ggml_tensor * in_scale, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_nelements(src) == ggml_nelements(dst));
+    GGML_ASSERT(in_scale->type == GGML_TYPE_F32 && ggml_is_contiguous(in_scale));
+    if (!ggml_is_contiguous(src) || !ggml_is_contiguous(dst) || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src->ne[0] != in_scale->ne[0] || ggml_nelements(in_scale) != src->ne[0]) {
+        return false;
+    }
+    const float * scale_d = (const float *) in_scale->data;
+    switch (src->type) {
+        case GGML_TYPE_F32:
+            return ggml_cuda_op_fwht_impl<float, true>(ctx, src, dst, scale_d);
+        case GGML_TYPE_F16:
+            return ggml_cuda_op_fwht_impl<half, true>(ctx, src, dst, scale_d);
+        default:
+            return false;
+    }
+}
+
 bool ggml_cuda_op_mul_mat_use_fwht(const struct ggml_tensor * op) {
     const struct ggml_tensor * a = op->src[0];
     const struct ggml_tensor * b = op->src[1];
 
+    // The hint means src0 is a normalized Hadamard matrix, which the transform does not need to read:
+    // accept F16 as well (Loyal Puli stores the 512x512 rotation matrices as F16, like the CPU path does).
     return op->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
-           a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+           (a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F16) && op->type == GGML_TYPE_F32 &&
            (b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16) && ggml_is_contiguous(b) && ggml_is_contiguous(op) &&
            ggml_are_same_shape(b, op);
 }

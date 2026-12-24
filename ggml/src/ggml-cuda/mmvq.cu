@@ -1324,11 +1324,15 @@ static void mul_mat_vec_q_moe_launch(
 // All lanes stride over the superblocks of the K dimension together (coalesced reads), each group of
 // 4 lanes owns one quarter of a superblock (64 weights), and rows are accumulated in registers.
 // Uses chain-based trit unpacking, shared-memory scale/gain tables and a single dp4a per 4-weight chunk.
-template <int WARPS, int ROWS, typename dst_t>
-__global__ void __launch_bounds__(WARPS * 32, 12)
+template <int WARPS, int ROWS, int MINBLK, typename dst_t>
+__global__ void __launch_bounds__(WARPS * 32, MINBLK)
 mul_mat_vec_q_tq1_g_kernel(
-        const uint8_t * __restrict__ vx, const size_t nb01, const int blocks_per_row,
-        const int nrows_x, const int nrows_dst, const block_q8_1 * __restrict__ vy, dst_t * __restrict__ dst) {
+        const uint8_t * vx_ptr, const size_t nb01, const int blocks_per_row,
+        const int nrows_x, const int nrows_dst, const block_q8_1 * vy_ptr, dst_t * dst_ptr,
+        const float * out_scale) {
+    const uint8_t * GGML_CUDA_RESTRICT vx = vx_ptr;
+    const block_q8_1 * GGML_CUDA_RESTRICT vy = vy_ptr;
+    dst_t * GGML_CUDA_RESTRICT dst = dst_ptr;
     __shared__ float stab[256];
     __shared__ float sgs4[4];
     __shared__ float sm[WARPS][ROWS];
@@ -1343,6 +1347,7 @@ mul_mat_vec_q_tq1_g_kernel(
         sgs4[tid] = tq1_g_gain_cuda(tid);
     }
     __syncthreads();
+    ggml_cuda_pdl_sync();
 
     const int t = tid & 3;     // lane within a 4-lane group: quarter of the superblock
     const int grp = tid >> 2;  // 0..WARPS*8-1
@@ -1378,8 +1383,7 @@ mul_mat_vec_q_tq1_g_kernel(
             const uint32_t w2 = tq1_g_load_u32_u16(x + 32 + 4 * t);
             const uint32_t wb = tq1_g_load_u32_u16(x + 48);
             const uint32_t gw = tq1_g_load_u32_u16(x + 52);
-            uint16_t s16;
-            memcpy(&s16, x + 56, 2);
+            const uint16_t s16 = *reinterpret_cast<const uint16_t *>(x + 56);
             const float sc0 = stab[s16 & 0xFF];
             const float sc1 = stab[s16 >> 8];
             float ys[8];
@@ -1429,6 +1433,8 @@ mul_mat_vec_q_tq1_g_kernel(
         }
     }
 
+    ggml_cuda_pdl_lc();
+
     const int warp = tid >> 5;
     const int lane = tid & 31;
 #pragma unroll
@@ -1452,41 +1458,53 @@ mul_mat_vec_q_tq1_g_kernel(
             }
             const int row = row0 + i;
             if (lane == 0 && row < nrows_x && row < nrows_dst) {
+                if (out_scale) {
+                    v *= out_scale[row];
+                }
                 dst[row] = ggml_cuda_cast<dst_t>(v);
             }
         }
     }
 }
 
-template <int WARPS, int ROWS, typename dst_t>
+template <int WARPS, int ROWS, int MINBLK, typename dst_t>
 static void mul_mat_vec_q_tq1_g_launch_t(
         const uint8_t * vx, size_t nb01, int blocks_per_row, int nrows_x, int nrows_dst,
-        const block_q8_1 * vy, void * dst, cudaStream_t stream) {
+        const block_q8_1 * vy, void * dst, const float * out_scale, cudaStream_t stream) {
     const dim3 grid((nrows_x + ROWS - 1) / ROWS);
-    mul_mat_vec_q_tq1_g_kernel<WARPS, ROWS, dst_t><<<grid, WARPS * 32, 0, stream>>>(
-        vx, nb01, blocks_per_row, nrows_x, nrows_dst, vy, (dst_t *) dst);
+    const dim3 block(WARPS * 32);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
+    ggml_cuda_kernel_launch(mul_mat_vec_q_tq1_g_kernel<WARPS, ROWS, MINBLK, dst_t>, launch_params,
+        vx, nb01, blocks_per_row, nrows_x, nrows_dst, vy, (dst_t *) dst, out_scale);
 }
 
 static void mul_mat_vec_q_tq1_g_launch(
         const void * vx, const void * vy, void * dst, const ggml_type type_dst,
         const int ncols_x, const int nrows_x, const int nrows_dst,
-        const int stride_row_x, cudaStream_t stream) {
+        const int stride_row_x, const float * out_scale, cudaStream_t stream) {
     const int blocks_per_row = ncols_x / QK_TQ1_G;
     const size_t nb01 = (size_t) stride_row_x * sizeof(block_tq1_g);
     const uint8_t * vx_b = (const uint8_t *) vx;
     const block_q8_1 * vy_q = (const block_q8_1 *) vy;
+    // per-shape tuning on RTX 5060 Ti (sm_120a)
+    const bool use_w4   = nrows_x <= 4096;
+    const bool use_r10  = nrows_x >= 19968;
     if (type_dst == GGML_TYPE_F32) {
-        if (nrows_x <= 4096) {
-            mul_mat_vec_q_tq1_g_launch_t<2, 6, float>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, stream);
+        if (use_w4) {
+            mul_mat_vec_q_tq1_g_launch_t<4, 8, 6, float>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, out_scale, stream);
+        } else if (use_r10) {
+            mul_mat_vec_q_tq1_g_launch_t<2, 10, 12, float>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, out_scale, stream);
         } else {
-            mul_mat_vec_q_tq1_g_launch_t<2, 8, float>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, stream);
+            mul_mat_vec_q_tq1_g_launch_t<2, 8, 12, float>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, out_scale, stream);
         }
     } else {
         GGML_ASSERT(type_dst == GGML_TYPE_BF16);
-        if (nrows_x <= 4096) {
-            mul_mat_vec_q_tq1_g_launch_t<2, 6, nv_bfloat16>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, stream);
+        if (use_w4) {
+            mul_mat_vec_q_tq1_g_launch_t<4, 8, 6, nv_bfloat16>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, out_scale, stream);
+        } else if (use_r10) {
+            mul_mat_vec_q_tq1_g_launch_t<2, 10, 12, nv_bfloat16>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, out_scale, stream);
         } else {
-            mul_mat_vec_q_tq1_g_launch_t<2, 8, nv_bfloat16>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, stream);
+            mul_mat_vec_q_tq1_g_launch_t<2, 8, 12, nv_bfloat16>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, out_scale, stream);
         }
     }
 }
@@ -1529,9 +1547,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1 &&
                 nsamples_x == 1 && nsamples_dst == 1 &&
                 warp_size == 32 && GGML_CUDA_CC_IS_NVIDIA(cc) && nrows_x > 0 &&
-                stride_row_x == blocks_per_row_x &&
+                stride_row_x == blocks_per_row_x && ((uintptr_t) vx & 1) == 0 &&
                 (type_dst == GGML_TYPE_F32 || type_dst == GGML_TYPE_BF16)) {
-            mul_mat_vec_q_tq1_g_launch(vx, vy, dst, type_dst, ncols_x, nrows_x, nrows_dst, stride_row_x, stream);
+            mul_mat_vec_q_tq1_g_launch(vx, vy, dst, type_dst, ncols_x, nrows_x, nrows_dst, stride_row_x, (const float *) fusion.x_row_scale, stream);
             return;
         }
     }
@@ -1925,6 +1943,12 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(fusion->gate_bias->ne[0] == dst->ne[0]);
             GGML_ASSERT(!ids || fusion->gate_bias->ne[1] == src0->ne[2]);
             fusion_local.gate_bias = fusion->gate_bias->data;
+        }
+        if (fusion->x_row_scale) {
+            GGML_ASSERT(fusion->x_row_scale->type == GGML_TYPE_F32);
+            GGML_ASSERT(ggml_is_contiguous(fusion->x_row_scale));
+            GGML_ASSERT(fusion->x_row_scale->ne[0] == dst->ne[0] && ggml_nelements(fusion->x_row_scale) == dst->ne[0]);
+            fusion_local.x_row_scale = fusion->x_row_scale->data;
         }
         if (fusion->x_scale) {
             GGML_ASSERT(fusion->x_scale->type == GGML_TYPE_F32);

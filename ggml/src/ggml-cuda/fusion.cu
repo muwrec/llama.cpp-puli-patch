@@ -1,5 +1,6 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "fwht.cuh"
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
@@ -2425,6 +2426,70 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fused_node_count  = 3;
                 break;
             }
+        }
+    }
+
+    // Loyal Puli: MUL(x, in_scale) -> RESHAPE(view) -> MUL_MAT with HADAMARD hint.
+    // Fold in_scale into the FWHT input read and skip both the MUL and the hint node.
+    // Loyal Puli: MUL(x, in_scale) -> RESHAPE(view) -> MUL_MAT with HADAMARD hint.
+    // Fold in_scale into the FWHT input read and skip both the MUL and the hint node.
+    if (node->op == GGML_OP_MUL && i + 2 < cgraph->n_nodes &&
+            ggml_node_has_n_uses(cgraph, i, 1) &&
+            ggml_node_get_use_count(cgraph, i + 1) == 1 &&
+            !(cgraph->nodes[i + 1]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        ggml_tensor * mul_node  = cgraph->nodes[i];
+        ggml_tensor * view_node = cgraph->nodes[i + 1];
+        ggml_tensor * fwht_node = cgraph->nodes[i + 2];
+        const bool is_view = (view_node->op == GGML_OP_RESHAPE || view_node->op == GGML_OP_VIEW) &&
+                             view_node->view_src == mul_node && view_node->src[0] == mul_node;
+        const ggml_tensor * scale = nullptr;
+        const ggml_tensor * src   = nullptr;
+        if (is_view && ggml_cuda_op_mul_mat_use_fwht(fwht_node) && fwht_node->src[1] == view_node &&
+                !(fwht_node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            if (mul_node->src[0] != nullptr && mul_node->src[1] != nullptr) {
+                const ggml_tensor * a = mul_node->src[0];
+                const ggml_tensor * b = mul_node->src[1];
+                const bool a_scale = a->type == GGML_TYPE_F32 && a->ne[0] == mul_node->ne[0] &&
+                                     ggml_nelements(a) == mul_node->ne[0] && a->op == GGML_OP_NONE;
+                const bool b_scale = b->type == GGML_TYPE_F32 && b->ne[0] == mul_node->ne[0] &&
+                                     ggml_nelements(b) == mul_node->ne[0] && b->op == GGML_OP_NONE;
+                if (a_scale) { scale = a; src = b; }
+                else if (b_scale) { scale = b; src = a; }
+            }
+        }
+        const int out_nodes[1] = { i + 2 };
+        if (scale != nullptr && src != nullptr && (src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16) &&
+                ggml_nelements(mul_node) == ggml_nelements(fwht_node) && ggml_is_contiguous(scale) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1)) {
+            if (ggml_cuda_op_fwht_scale(*cuda_ctx, src, scale, fwht_node)) {
+                return 2;
+            }
+        }
+    }
+
+    // TQ1_G batch-1 MMVQ + per-row MUL (Loyal Puli out_scale): fold the scale into the GEMV epilogue.
+    if (ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL })) {
+        const int out_nodes[1] = { i + 1 };
+        const ggml_tensor * mm_node  = cgraph->nodes[i];
+        ggml_tensor * mul_node       = cgraph->nodes[i + 1];
+        const ggml_tensor * src0 = mm_node->src[0];
+        const ggml_tensor * src1 = mm_node->src[1];
+        const ggml_tensor * scale = nullptr;
+        if (mul_node->src[0] == mm_node) {
+            scale = mul_node->src[1];
+        } else if (mul_node->src[1] == mm_node) {
+            scale = mul_node->src[0];
+        }
+        if (scale != nullptr && src0->type == GGML_TYPE_TQ1_G &&
+                mm_node->ne[1] == 1 && scale->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(scale) && scale->ne[0] == mm_node->ne[0] &&
+                ggml_nelements(scale) == mm_node->ne[0] &&
+                (mul_node->type == GGML_TYPE_F32 || mul_node->type == GGML_TYPE_BF16) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1)) {
+            ggml_cuda_mm_fusion_args_host fusion_data{};
+            fusion_data.x_row_scale = scale;
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, nullptr, mul_node, &fusion_data);
+            return 1;
         }
     }
 

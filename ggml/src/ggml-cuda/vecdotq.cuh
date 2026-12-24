@@ -1478,24 +1478,25 @@ static __device__ __forceinline__ uint32_t tq1_g_unpack4_plus1(uint32_t w, const
 
 static __device__ __forceinline__ uint32_t tq1_g_load_u32_u16(const uint8_t * q) {
     // x is 2-byte aligned (sizeof(block_tq1_g) == 58), so 16-bit loads are always aligned.
-    uint16_t lo, hi;
-    memcpy(&lo, q + 0, 2);
-    memcpy(&hi, q + 2, 2);
+    // Use typed 16-bit loads: memcpy from uint8_t* gets lowered to two byte loads by nvcc.
+    const uint16_t lo = *reinterpret_cast<const uint16_t *>(q + 0);
+    const uint16_t hi = *reinterpret_cast<const uint16_t *>(q + 2);
     return (uint32_t) lo | ((uint32_t) hi << 16);
 }
 
 // Unpack the 5 base-3 digits of the 4 bytes in w into 5 packed uint32 words holding (trit + 1) in {0,1,2}.
-// Uses a multiply-by-3 carry chain: 2 IMAD + 1 SHF + 4 LOP3 per digit, no PRMT.
+// Two 16-bit lanes per word: multiply by 3 keeps the carry (next digit) in the high byte, and a single
+// byte_perm gathers the four digits. 2 IMAD + 2 LOP3 + 1 PRMT per digit.
 static __device__ __forceinline__ void tq1_g_unpack5_plus1(uint32_t w, uint32_t t[5]) {
-    uint32_t e = w & 0x00FF00FFu;
-    uint32_t o = (w >> 8) & 0x00FF00FFu;
+    uint32_t vlo = __byte_perm(w, 0u, 0x4140); // bytes 0,1 in 16-bit lanes
+    uint32_t vhi = __byte_perm(w, 0u, 0x4342); // bytes 2,3 in 16-bit lanes
 #pragma unroll
     for (int d = 0; d < 5; ++d) {
-        const uint32_t me = e * 3u;
-        const uint32_t mo = o * 3u;
-        t[d] = ((me >> 8) & 0x00030003u) | (mo & 0x03000300u);
-        e = me & 0x00FF00FFu;
-        o = mo & 0x00FF00FFu;
+        const uint32_t wlo = vlo * 3u;
+        const uint32_t whi = vhi * 3u;
+        vlo = wlo & 0x00FF00FFu;
+        vhi = whi & 0x00FF00FFu;
+        t[d] = __byte_perm(wlo, whi, 0x7531);
     }
 }
 
