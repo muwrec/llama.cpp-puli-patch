@@ -169,13 +169,13 @@ enum ggml_cuda_convert_param {
     GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
 };
 
-// the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
+// the convert scratch of a producer, or nullptr; used by fused RMS_NORM -> MUL and FWHT nodes
 static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * producer) {
-    if (producer->op != GGML_OP_MUL || producer->extra == nullptr) {
+    if ((producer->op != GGML_OP_MUL && producer->op != GGML_OP_MUL_MAT) || producer->extra == nullptr) {
         return nullptr;
     }
     ggml_tensor * scratch = (ggml_tensor *) producer->extra;
-    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a MUL must be its convert scratch");
+    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra must be its convert scratch");
     return scratch;
 }
 

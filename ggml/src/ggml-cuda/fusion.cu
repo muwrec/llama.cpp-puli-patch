@@ -2431,8 +2431,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     // Loyal Puli: MUL(x, in_scale) -> RESHAPE(view) -> MUL_MAT with HADAMARD hint.
     // Fold in_scale into the FWHT input read and skip both the MUL and the hint node.
-    // Loyal Puli: MUL(x, in_scale) -> RESHAPE(view) -> MUL_MAT with HADAMARD hint.
-    // Fold in_scale into the FWHT input read and skip both the MUL and the hint node.
     if (node->op == GGML_OP_MUL && i + 2 < cgraph->n_nodes &&
             ggml_node_has_n_uses(cgraph, i, 1) &&
             ggml_node_get_use_count(cgraph, i + 1) == 1 &&
@@ -2461,7 +2459,24 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (scale != nullptr && src != nullptr && (src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16) &&
                 ggml_nelements(mul_node) == ggml_nelements(fwht_node) && ggml_is_contiguous(scale) &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1)) {
-            if (ggml_cuda_op_fwht_scale(*cuda_ctx, src, scale, fwht_node)) {
+            bool write_f32 = true;
+            if (ggml_cuda_convert_scratch(fwht_node) != nullptr && i + 4 < cgraph->n_nodes &&
+                    ggml_node_get_use_count(cgraph, i + 2) == 1 &&
+                    ggml_node_get_use_count(cgraph, i + 3) == 1 &&
+                    !(cgraph->nodes[i + 3]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                const ggml_tensor * out_view = cgraph->nodes[i + 3];
+                const ggml_tensor * mm_node  = cgraph->nodes[i + 4];
+                const bool out_is_view = (out_view->op == GGML_OP_RESHAPE || out_view->op == GGML_OP_VIEW) &&
+                    out_view->view_src == fwht_node && out_view->view_offs == 0 && ggml_is_contiguous(out_view);
+                if (out_is_view && mm_node->op == GGML_OP_MUL_MAT && mm_node->src[1] == out_view &&
+                        mm_node->src[0] != nullptr && !mm_node->src[0]->view_src &&
+                        mm_node->src[1]->ne[1] == 1 &&
+                        (mm_node->type == GGML_TYPE_F32 || mm_node->type == GGML_TYPE_BF16) &&
+                        ggml_cuda_should_use_mmvq(mm_node->src[0]->type, ggml_cuda_info().devices[cuda_ctx->device].cc, mm_node->src[1]->ne[1])) {
+                    write_f32 = false;
+                }
+            }
+            if (ggml_cuda_op_fwht_scale(*cuda_ctx, src, scale, fwht_node, write_f32)) {
                 return 2;
             }
         }
@@ -2809,13 +2824,19 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
     const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
     const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
     if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
-            ggml_nelements(producer) != ggml_nelements(src1) || producer->ne[0] != src1->ne[0]) {
+            ggml_nelements(producer) != ggml_nelements(src1)) {
         return nullptr;
     }
 
     // written in the current graph_compute call, for all rows of src1
-    if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
-            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
+    const int64_t nrows_written = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS);
+    const bool shape_match = producer->ne[0] == src1->ne[0]
+        ? nrows_written == ggml_nrows(src1)
+        : (producer->op == GGML_OP_MUL_MAT &&
+           src1->ne[0] % producer->ne[0] == 0 &&
+           src1->ne[0] % MATRIX_ROW_PADDING == 0 &&
+           nrows_written * producer->ne[0] == ggml_nrows(src1) * src1->ne[0]);
+    if (!shape_match || ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
         return nullptr;
     }
 
@@ -2854,10 +2875,12 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         return env == nullptr || atoi(env) != 0;
     }();
 
-    // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
+    // producers: the MUL of a fused RMS_NORM -> MUL, or the MUL_MAT of a fused in-scale FWHT
     struct producer_info {
-        int norm; // the RMS_NORM, the MUL is norm + 1
-        int last; // the last node that may read the converted rows, -1 if none
+        int     start;   // first node of the fused producer
+        int     prod;    // node index of the producer tensor itself
+        int     last;    // the last node that may read the converted rows, -1 if none
+        int64_t max_ne0; // max row width among readers (matches producer->ne[0] for RMS_NORM)
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
@@ -2875,7 +2898,27 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
             continue;
         }
-        producers[mul] = { i, -1 };
+        producers[mul] = { i, i + 1, -1, ne0 };
+    }
+
+    for (int i = 0; i + 2 < cgraph->n_nodes; ++i) {
+        ggml_tensor * mul_node  = cgraph->nodes[i];
+        ggml_tensor * view_node = cgraph->nodes[i + 1];
+        ggml_tensor * fwht_node = cgraph->nodes[i + 2];
+        if (mul_node->op != GGML_OP_MUL || !ggml_cuda_op_mul_mat_use_fwht(fwht_node)) {
+            continue;
+        }
+        // a link left from an earlier split of the same graph
+        fwht_node->extra = nullptr;
+
+        const bool is_view = (view_node->op == GGML_OP_RESHAPE || view_node->op == GGML_OP_VIEW) &&
+            view_node->view_src == mul_node && view_node->src[0] == mul_node;
+        const int64_t ne0 = fwht_node->ne[0];
+        if (!enabled || !is_view || fwht_node->src[1] != view_node || fwht_node->type != GGML_TYPE_F32 ||
+                (ne0 != 64 && ne0 != 128 && ne0 != 256 && ne0 != 512)) {
+            continue;
+        }
+        producers[fwht_node] = { i, i + 2, -1, ne0 };
     }
 
     if (producers.empty()) {
@@ -2893,8 +2936,16 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
             continue;
         }
         auto it = producers.find(ggml_cuda_convert_producer(src1));
-        if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
-            it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
+        if (it == producers.end() || j <= it->second.prod) {
+            continue;
+        }
+        const bool same_ne0 = it->first->ne[0] == src1->ne[0];
+        const bool fwht_reshape = it->first->op == GGML_OP_MUL_MAT &&
+            src1->ne[0] % it->first->ne[0] == 0 && src1->ne[0] % MATRIX_ROW_PADDING == 0 &&
+            ggml_nelements(it->first) == ggml_nelements(src1);
+        if (same_ne0 || fwht_reshape) {
+            it->second.last    = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
+            it->second.max_ne0 = std::max(it->second.max_ne0, src1->ne[0]);
         }
     }
 
@@ -2903,9 +2954,9 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
             continue;
         }
         // sized for the largest MMVQ batch, so the size does not depend on the batch size
-        const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
+        const int64_t ne0_padded = GGML_PAD(info.max_ne0, MATRIX_ROW_PADDING);
         const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
-        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
+        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.start], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
     }
