@@ -1,3 +1,40 @@
+## Loyal Puli 1.5 30B (TQ1_G) CUDA GPU Fork
+
+This fork adds NVIDIA CUDA GPU support and Blackwell (`sm_120a`) decode optimizations for [Loyal-Puli-1.5-30B-GGUF](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B-GGUF) (`TQ1_G`, 1.81 bpw ternary with gains, 7.07 GiB). The upstream Loyal Puli patch only runs on Apple CPU / regular CPUs.
+
+Default branch: `puli-tq1g-blackwell`.
+
+### Changes over the base Loyal Puli patch (`e824065fc`)
+- `b60542ee2` - CUDA `TQ1_G` support (dequantization, generic MMVQ, cuBLAS fallback, `GET_ROWS`).
+- `53e7ab96e` - Dedicated batch-1 `TQ1_G` decode GEMV kernel (`mul_mat_vec_q_tq1_g_kernel`).
+- `16e1512cb` - Out-scale epilogue fusion, in-scale FWHT fusion, PDL support, vectorized broadcast.
+- `0ec2efe94` - Fused `fwht_cuda` + `quantize_q8_1` via the existing convert scratch path, `in_scale` row wrap for batched prefill, `ggml_cuda_pdl_lc()` in `fwht_cuda`, `rows_per_block = 1`.
+- `6c26dfd5b` - 1-warp 6-row kernel (`<1, 6, 16>`) for large `TQ1_G` GEMV shapes (`nrows_x > 4096`), keeping `<4, 8, 6>` for `nrows_x <= 4096`.
+
+### Benchmarks (RTX 5060 Ti 16 GB, `sm_120a`, CUDA 13.2)
+`llama-bench -t 1 -p 0 -n 128 -r 5 -fa 1` on `Loyal-Puli-1.5-30B-TQ1_G.gguf` (27.88B, 7.07 GiB):
+
+| Stage | tg128 (t/s) |
+| --- | ---: |
+| Initial CUDA patch (`b60542ee2`) | 15.88 +/- 0.04 |
+| Dedicated decode GEMV (`53e7ab96e`) | 37.17 |
+| + PDL | 41.11 +/- 0.18 |
+| + out-scale fusion | 42.81 +/- 0.04 |
+| + in-scale FWHT fusion (`16e1512cb`, clean GPU) | 43.2 - 44.4 |
+| + fused FWHT+Q8_1, PDL launch, `<1, 6, 16>` GEMV (`6c26dfd5b`, with background desktop apps) | 42.98 +/- 0.13 |
+
+### Build & Run
+```sh
+git clone -b puli-tq1g-blackwell https://github.com/muwrec/llama.cpp-puli-patch.git
+cd llama.cpp-puli-patch
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120a -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 16
+
+./build/bin/llama-cli -m /path/to/Loyal-Puli-1.5-30B-TQ1_G.gguf -ngl 99 -fa 1 -p "The capital of France is" -n 64
+```
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
