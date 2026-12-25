@@ -1346,7 +1346,11 @@ mul_mat_vec_q_tq1_g_kernel(
     if (tid < 4) {
         sgs4[tid] = tq1_g_gain_cuda(tid);
     }
-    __syncthreads();
+    if constexpr (WARPS > 1) {
+        __syncthreads();
+    } else {
+        __syncwarp();
+    }
     ggml_cuda_pdl_sync();
 
     const int t = tid & 3;     // lane within a 4-lane group: quarter of the superblock
@@ -1435,23 +1439,11 @@ mul_mat_vec_q_tq1_g_kernel(
 
     ggml_cuda_pdl_lc();
 
-    const int warp = tid >> 5;
     const int lane = tid & 31;
-#pragma unroll
-    for (int i = 0; i < ROWS; ++i) {
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            acc[i] += __shfl_down_sync(0xffffffffu, acc[i], off);
-        }
-        if (lane == 0) {
-            sm[warp][i] = acc[i];
-        }
-    }
-    __syncthreads();
-    if (warp == 0) {
+    if constexpr (WARPS == 1) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
-            float v = lane < WARPS ? sm[lane][i] : 0.0f;
+            float v = acc[i];
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
                 v += __shfl_down_sync(0xffffffffu, v, off);
@@ -1462,6 +1454,36 @@ mul_mat_vec_q_tq1_g_kernel(
                     v *= out_scale[row];
                 }
                 dst[row] = ggml_cuda_cast<dst_t>(v);
+            }
+        }
+    } else {
+        const int warp = tid >> 5;
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc[i] += __shfl_down_sync(0xffffffffu, acc[i], off);
+            }
+            if (lane == 0) {
+                sm[warp][i] = acc[i];
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                float v = lane < WARPS ? sm[lane][i] : 0.0f;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    v += __shfl_down_sync(0xffffffffu, v, off);
+                }
+                const int row = row0 + i;
+                if (lane == 0 && row < nrows_x && row < nrows_dst) {
+                    if (out_scale) {
+                        v *= out_scale[row];
+                    }
+                    dst[row] = ggml_cuda_cast<dst_t>(v);
+                }
             }
         }
     }
@@ -1487,24 +1509,19 @@ static void mul_mat_vec_q_tq1_g_launch(
     const uint8_t * vx_b = (const uint8_t *) vx;
     const block_q8_1 * vy_q = (const block_q8_1 *) vy;
     // per-shape tuning on RTX 5060 Ti (sm_120a)
-    const bool use_w4   = nrows_x <= 4096;
-    const bool use_r10  = nrows_x >= 19968;
+    const bool use_w4 = nrows_x <= 4096;
     if (type_dst == GGML_TYPE_F32) {
         if (use_w4) {
             mul_mat_vec_q_tq1_g_launch_t<4, 8, 6, float>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, out_scale, stream);
-        } else if (use_r10) {
-            mul_mat_vec_q_tq1_g_launch_t<2, 10, 12, float>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, out_scale, stream);
         } else {
-            mul_mat_vec_q_tq1_g_launch_t<2, 8, 12, float>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, out_scale, stream);
+            mul_mat_vec_q_tq1_g_launch_t<1, 6, 16, float>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, out_scale, stream);
         }
     } else {
         GGML_ASSERT(type_dst == GGML_TYPE_BF16);
         if (use_w4) {
             mul_mat_vec_q_tq1_g_launch_t<4, 8, 6, nv_bfloat16>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, out_scale, stream);
-        } else if (use_r10) {
-            mul_mat_vec_q_tq1_g_launch_t<2, 10, 12, nv_bfloat16>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, out_scale, stream);
         } else {
-            mul_mat_vec_q_tq1_g_launch_t<2, 8, 12, nv_bfloat16>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, out_scale, stream);
+            mul_mat_vec_q_tq1_g_launch_t<1, 6, 16, nv_bfloat16>(vx_b, nb01, blocks_per_row, nrows_x, nrows_dst, vy_q, dst, out_scale, stream);
         }
     }
 }
