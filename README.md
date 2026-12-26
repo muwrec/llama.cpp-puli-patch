@@ -10,6 +10,7 @@ Default branch: `puli-tq1g-blackwell`.
 - `16e1512cb` - Out-scale epilogue fusion, in-scale FWHT fusion, PDL support, vectorized broadcast.
 - `0ec2efe94` - Fused `fwht_cuda` + `quantize_q8_1` via the existing convert scratch path, `in_scale` row wrap for batched prefill, `ggml_cuda_pdl_lc()` in `fwht_cuda`, `rows_per_block = 1`.
 - `6c26dfd5b` - 1-warp 6-row kernel (`<1, 6, 16>`) for large `TQ1_G` GEMV shapes (`nrows_x > 4096`), keeping `<4, 8, 6>` for `nrows_x <= 4096`.
+- `e5f55550d` - Rebalanced `TQ1_G` GEMV K tail when fewer superblocks remain than rows (`ncols = 6656`): each group takes one row over the 2 leftover superblocks instead of 2 of 8 groups taking 6 rows.
 
 ### Benchmarks (RTX 5060 Ti 16 GB, `sm_120a`, CUDA 13.2)
 `llama-bench -t 1 -p 0 -n 128 -r 5 -fa 1` on `Loyal-Puli-1.5-30B-TQ1_G.gguf` (27.88B, 7.07 GiB):
@@ -22,6 +23,7 @@ Default branch: `puli-tq1g-blackwell`.
 | + out-scale fusion | 42.81 +/- 0.04 |
 | + in-scale FWHT fusion (`16e1512cb`, clean GPU) | 43.2 - 44.4 |
 | + fused FWHT+Q8_1, PDL launch, `<1, 6, 16>` GEMV (`6c26dfd5b`, with background desktop apps) | 42.98 +/- 0.13 |
+| + K tail rebalance (`e5f55550d`) | 46.29 +/- 0.21 |
 
 ### Build & Run
 ```sh
